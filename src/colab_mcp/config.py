@@ -17,6 +17,9 @@ CONFIG_DIR = Path(
 TOKEN_PATH = CONFIG_DIR / "oauth_token.json"
 SESSIONS_PATH = CONFIG_DIR / "sessions.json"
 SETTINGS_PATH = CONFIG_DIR / "settings.json"
+# Pending OAuth login (PKCE verifier + redirect URI) kept next to the token so a
+# restarted MCP server can still complete a login started in a previous process.
+PENDING_LOGIN_FILENAME = "pending_login.json"
 
 # Colab endpoints (same production endpoints used by the official Colab CLI).
 COLAB_DOMAIN = os.environ.get("COLAB_MCP_DOMAIN", "https://colab.research.google.com")
@@ -67,6 +70,11 @@ DRIVE_OPEN_BROWSER = os.environ.get("COLAB_MCP_DRIVE_NO_BROWSER", "").strip().lo
 
 # Authentication provider: "oauth2" (default, browser consent) or "adc".
 AUTH_MODE = os.environ.get("COLAB_MCP_AUTH", "oauth2").strip().lower()
+
+# How long a pending OAuth login stays completable.  The PKCE verifier is on
+# disk, so this window also covers a server restart between `colab_auth_login`
+# and `colab_auth_complete`.
+PENDING_LOGIN_TTL = float(os.environ.get("COLAB_MCP_PENDING_LOGIN_TTL", "600"))
 
 # Set COLAB_MCP_PUBLIC_API=1 to force the public Colab API
 # (colaboratory.googleapis.com) instead of the tunnel API.

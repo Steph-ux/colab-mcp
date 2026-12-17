@@ -99,6 +99,45 @@ class TokenStore:
         return False
 
 
+class PendingLoginStore:
+    """Persists a pending OAuth login across processes (owner-only ACL).
+
+    Only the short-lived PKCE ``code_verifier``, the redirect URI and the auth
+    URL are written: the file holds no token, and it is removed as soon as the
+    login completes, is cancelled, or expires.
+    """
+
+    def __init__(self, path: Path | None = None):
+        self.path = Path(path) if path else config.CONFIG_DIR / config.PENDING_LOGIN_FILENAME
+
+    def load(self) -> dict[str, Any] | None:
+        if not self.path.exists():
+            return None
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Could not read pending login file %s: %s", self.path, exc)
+            return None
+        if not isinstance(data, dict) or not data.get("code_verifier"):
+            return None
+        return data
+
+    def save(self, payload: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, self.path)
+        with contextlib.suppress(OSError):
+            os.chmod(self.path, 0o600)
+
+    def delete(self) -> bool:
+        if self.path.exists():
+            with contextlib.suppress(OSError):
+                self.path.unlink()
+            return True
+        return False
+
+
 class _CallbackHandler(BaseHTTPRequestHandler):
     """Receives the OAuth redirect on http://localhost:<port>/."""
 
@@ -142,14 +181,25 @@ class _CallbackServer(ThreadingHTTPServer):
 
 
 class PendingLogin:
-    def __init__(self, flow: InstalledAppFlow, server: _CallbackServer | None, auth_url: str,
-                 redirect_uri: str, method: str):
+    def __init__(
+        self,
+        flow: InstalledAppFlow,
+        server: _CallbackServer | None,
+        auth_url: str,
+        redirect_uri: str,
+        method: str,
+        created_at: float | None = None,
+        code_verifier: str | None = None,
+    ):
         self.flow = flow
         self.server = server
         self.auth_url = auth_url
         self.redirect_uri = redirect_uri
         self.method = method
-        self.created_at = time.time()
+        self.created_at = created_at if created_at is not None else time.time()
+        self.code_verifier = code_verifier
+        # True when the login was rebuilt from disk in a later process.
+        self.resumed = False
         self.thread: threading.Thread | None = None
         if server is not None:
             self.thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -188,9 +238,15 @@ class AuthManager:
         token_store: TokenStore | None = None,
         client_config_path: Path | None = None,
         open_browser: bool = True,
+        pending_store: PendingLoginStore | None = None,
     ):
         self.mode = (mode or config.AUTH_MODE).lower()
         self.tokens = token_store or TokenStore()
+        # Keep the pending ticket beside the token file, so tests and CLI
+        # overrides never touch the real config directory.
+        self.pending = pending_store or PendingLoginStore(
+            Path(self.tokens.path).parent / config.PENDING_LOGIN_FILENAME
+        )
         self.client_config_path = client_config_path
         self.open_browser = open_browser
         self._lock = threading.RLock()
@@ -296,11 +352,18 @@ class AuthManager:
             except AuthError as exc:
                 result["error"] = str(exc)
                 result["code"] = exc.code
-            if self._pending is not None:
+            pending = self._pending or self._restore_pending()
+            if pending is not None:
+                age = max(0.0, time.time() - pending.created_at)
                 result["pending_login"] = True
-                result["pending_auth_url"] = self._pending.auth_url
-                result["pending_method"] = self._pending.method
-                result["pending_age_seconds"] = round(time.time() - self._pending.created_at, 1)
+                result["pending_auth_url"] = pending.auth_url
+                result["pending_method"] = pending.method
+                result["pending_age_seconds"] = round(age, 1)
+                result["pending_expires_in_seconds"] = round(
+                    max(0.0, config.PENDING_LOGIN_TTL - age), 1
+                )
+                if pending.resumed:
+                    result["pending_resumed"] = True
             return result
 
     # ------------------------------------------------------------------- login
@@ -321,8 +384,12 @@ class AuthManager:
         with self._lock:
             if self.mode == "adc":
                 raise AuthError("Le mode ADC est actif (COLAB_MCP_AUTH=adc); pas de login OAuth.")
+            if self._pending is None:
+                # An earlier process may have left a live ticket on disk:
+                # reuse it instead of showing a second consent screen.
+                self._restore_pending()
             if self._pending is not None:
-                if time.time() - self._pending.created_at < 600:
+                if time.time() - self._pending.created_at < config.PENDING_LOGIN_TTL:
                     return self._login_payload(self._pending)
                 self._close_pending()
 
@@ -334,8 +401,12 @@ class AuthManager:
                 if login_hint:
                     kwargs["login_hint"] = login_hint
                 auth_url, _ = flow.authorization_url(**kwargs)
-                pending = PendingLogin(flow, None, auth_url, config.REMOTE_REDIRECT_URI, "remote")
+                pending = PendingLogin(
+                    flow, None, auth_url, config.REMOTE_REDIRECT_URI, "remote",
+                    code_verifier=getattr(flow, "code_verifier", None),
+                )
                 self._pending = pending
+                self._save_pending(pending)
                 return self._login_payload(pending)
 
             # Loopback flow: bind first so the redirect URI carries the real port.
@@ -348,8 +419,12 @@ class AuthManager:
             if login_hint:
                 kwargs["login_hint"] = login_hint
             auth_url, _ = flow.authorization_url(**kwargs)
-            pending = PendingLogin(flow, server, auth_url, redirect_uri, "loopback")
+            pending = PendingLogin(
+                flow, server, auth_url, redirect_uri, "loopback",
+                code_verifier=getattr(flow, "code_verifier", None),
+            )
             self._pending = pending
+            self._save_pending(pending)
             should_open = self.open_browser if open_browser is None else open_browser
             if should_open:
                 with contextlib.suppress(Exception):
@@ -358,23 +433,73 @@ class AuthManager:
 
     @staticmethod
     def _login_payload(pending: PendingLogin) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "status": "pending",
             "method": pending.method,
             "auth_url": pending.auth_url,
             "redirect_uri": pending.redirect_uri,
+            "expires_in_seconds": round(
+                max(0.0, config.PENDING_LOGIN_TTL - (time.time() - pending.created_at)), 1
+            ),
             "instructions": (
                 "Ouvrez auth_url dans un navigateur, approuvez l'accès, puis appelez "
                 "`colab_auth_status` (loopback: capture automatique). En mode remote, "
-                "copiez le code affiché par Google et appelez `colab_auth_login_complete`."
+                "copiez le code affiché par Google et appelez `colab_auth_complete`."
             ),
         }
+        if pending.resumed:
+            payload["resumed"] = True
+            payload["note"] = (
+                "Login repris depuis le disque après redémarrage du serveur: le callback "
+                "local n'existe plus, fournissez le code avec `colab_auth_complete`."
+            )
+        return payload
 
     def _close_pending(self) -> None:
         if self._pending is not None:
             if self._pending.server is not None:
                 self._pending.close()
             self._pending = None
+        self.pending.delete()
+
+    def _save_pending(self, pending: PendingLogin) -> None:
+        """Persist the PKCE verifier so a restart does not orphan the login."""
+        if not pending.code_verifier:
+            return
+        self.pending.save({
+            "version": 1,
+            "redirect_uri": pending.redirect_uri,
+            "code_verifier": pending.code_verifier,
+            "auth_url": pending.auth_url,
+            "method": pending.method,
+            "created_at": pending.created_at,
+        })
+
+    def _restore_pending(self) -> PendingLogin | None:
+        """Rebuild a login saved by an earlier process, if it is still fresh."""
+        if self._pending is not None:
+            return self._pending
+        data = self.pending.load()
+        if data is None:
+            return None
+        created_at = float(data.get("created_at") or 0.0)
+        if created_at <= 0 or time.time() - created_at > config.PENDING_LOGIN_TTL:
+            self.pending.delete()
+            return None
+        redirect_uri = str(data.get("redirect_uri") or config.REMOTE_REDIRECT_URI)
+        method = str(data.get("method") or "remote")
+        try:
+            flow = self._new_flow(redirect_uri)
+        except AuthError:
+            return None
+        flow.code_verifier = data["code_verifier"]
+        pending = PendingLogin(
+            flow, None, str(data.get("auth_url") or ""), redirect_uri, method,
+            created_at=created_at, code_verifier=data["code_verifier"],
+        )
+        pending.resumed = True
+        self._pending = pending
+        return pending
 
     def _finish(self, code: str) -> dict[str, Any]:
         pending = self._pending
@@ -404,7 +529,7 @@ class AuthManager:
     def poll_login(self) -> dict[str, Any]:
         """Complete a pending loopback login if Google has redirected back."""
         with self._lock:
-            if self._pending is None:
+            if self._pending is None and self._restore_pending() is None:
                 return {"status": "no_pending_login"}
             if self._pending.method == "remote":
                 return self._login_payload(self._pending)
@@ -432,10 +557,12 @@ class AuthManager:
     def complete_login(self, code: str) -> dict[str, Any]:
         """Finish a login from a manually supplied authorization code."""
         with self._lock:
-            if self._pending is None:
-                # Headless flow: user may have started it from another process.
+            if self._pending is None and self._restore_pending() is None:
+                # Nothing in memory and nothing usable on disk: the ticket
+                # expired, was already consumed, or was never saved.
                 raise AuthError(
-                    "Aucun login en attente. Appelez d'abord `colab_auth_login(method='remote')`."
+                    "Aucun login en attente (ticket expiré ou déjà utilisé). "
+                    "Appelez d'abord `colab_auth_login(method='remote')`."
                 )
             return self._finish(code.strip())
 

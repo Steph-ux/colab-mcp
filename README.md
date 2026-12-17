@@ -94,6 +94,8 @@ Le serveur embarque le client OAuth public officiel de Colab (`oauth_client.json
 
 `COLAB_MCP_AUTH=adc` permet d'utiliser Application Default Credentials à la place du flux OAuth maison.
 
+Le login en cours est persisté dans `~/.config/colab-mcp/pending_login.json` (verifier PKCE + `redirect_uri` + URL d'autorisation, aucun token) pendant `COLAB_MCP_PENDING_LOGIN_TTL` secondes (600 par défaut), et supprimé dès que le login aboutit, est annulé ou expire. Un redémarrage du serveur entre `colab_auth_login(method="remote")` et `colab_auth_complete(code=...)` ne perd donc plus le `code_verifier` ; la reprise est signalée par `resumed: true` dans `colab_auth_status`. Sur POSIX le fichier est en `0600` ; sous Windows il hérite des ACL du profil utilisateur (comme `oauth_token.json`).
+
 ## Configuration
 
 Toutes les options passent par des variables d'environnement :
@@ -102,6 +104,7 @@ Toutes les options passent par des variables d'environnement :
 |---|---|---|
 | `COLAB_MCP_CONFIG_DIR` | `~/.config/colab-mcp` | Dossier token/sessions/settings. |
 | `COLAB_MCP_AUTH` | `oauth2` | `oauth2` ou `adc`. |
+| `COLAB_MCP_PENDING_LOGIN_TTL` | `600` | Durée pendant laquelle un login en cours reste reprenable après redémarrage (s). |
 | `COLAB_MCP_DOMAIN` | `https://colab.research.google.com` | Domaine backend Colab. |
 | `COLAB_MCP_PUBLIC_API` | `0` | `1` pour forcer l'API publique `colaboratory.googleapis.com`. |
 | `COLAB_MCP_REQUEST_TIMEOUT` | `120` | Timeout HTTP standard (s). |

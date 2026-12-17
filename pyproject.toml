@@ -49,7 +49,9 @@ dev = [
     "pytest-asyncio>=0.23",
     "websockets>=13.0",
     # tests/test_integration_jupyter.py starts a real local jupyter_server
+    # and needs a python3 kernelspec to launch a kernel
     "jupyter-server>=2.14",
+    "ipykernel>=6.29",
 ]
 
 [project.scripts]

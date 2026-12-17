@@ -256,3 +256,26 @@ def test_server_uses_real_auth_manager_for_auth_tools(tmp_path):
     assert res["code"] == "login_required"
     out = call(server, "colab_auth_logout")
     assert out["ok"] is True and out["status"] == "logged_out"
+
+
+def test_referenced_tool_names_exist():
+    """Every `colab_*` name mentioned in code or docs must be a real tool."""
+    import re
+    from pathlib import Path
+
+    import colab_mcp
+
+    package = Path(colab_mcp.__file__).parent
+    root = package.parents[1]
+    files = sorted(package.glob("*.py")) + [root / "README.md"]
+    known = set(EXPECTED_TOOLS)
+    # Backticked names that look like tools but are not: the upstream package
+    # and the Colab kernel extension used by the runtime transport.
+    not_tools = {"colab_cli", "colab_request"}
+    unknown: dict[str, set[str]] = {}
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        for name in re.findall(r"`(colab_[a-z0-9_]+)", text):
+            if name not in known and name not in not_tools:
+                unknown.setdefault(name, set()).add(path.name)
+    assert not unknown, f"docstrings/README reference unknown tools: {unknown}"

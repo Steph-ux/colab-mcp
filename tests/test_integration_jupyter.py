@@ -32,8 +32,25 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _has_python3_kernel() -> bool:
+    """A real jupyter_server can only launch a kernel that has a kernelspec."""
+    try:
+        from jupyter_client.kernelspec import KernelSpecManager
+    except ImportError:  # jupyter_client ships with the runtime dependencies
+        return False
+    try:
+        return "python3" in KernelSpecManager().find_kernel_specs()
+    except Exception:  # a broken kernels directory means "no kernel"
+        return False
+
+
 @pytest.fixture(scope="module")
 def jupyter_server(tmp_path_factory):
+    if not _has_python3_kernel():
+        pytest.skip(
+            "no python3 kernelspec: install the dev extra "
+            "(pip install -e '.[dev]', which pulls ipykernel)"
+        )
     root = tmp_path_factory.mktemp("jupyter-root")
     log_dir = tmp_path_factory.mktemp("jupyter-log")
     log_path = log_dir / "server.log"

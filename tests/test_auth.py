@@ -44,9 +44,12 @@ class FakeFlow:
         self.oauth2session = FakeOAuth2Session(redirect_uri)
         self.credentials = None
         self.seen_kwargs = {}
+        self.code_verifier = None
 
     def authorization_url(self, **kwargs):
         self.seen_kwargs = kwargs
+        if self.code_verifier is None:
+            self.code_verifier = "verifier-abc"
         return f"https://accounts.google.com/o/oauth2/auth?redirect_uri={self.redirect_uri}&x=1", "state-1"
 
     def fetch_token(self, code):
@@ -270,3 +273,122 @@ def test_status_probe_sets_email(tmp_path, monkeypatch):
     assert status["authenticated"] is True
     assert status["email"] == "user@example.com"
     assert status["name"] == "User"
+
+
+# ------------------------------------------------------- pending login on disk
+def test_pending_login_survives_restart(tmp_path, monkeypatch):
+    """A restart between start_login(remote) and complete_login keeps the PKCE verifier."""
+    token_path = tmp_path / "t.json"
+    first = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    monkeypatch.setattr(first, "_new_flow", lambda redirect_uri=None: FakeFlow(redirect_uri, first))
+    payload = first.start_login(method="remote")
+
+    pending_file = tmp_path / config.PENDING_LOGIN_FILENAME
+    assert pending_file.exists()
+    saved = json.loads(pending_file.read_text(encoding="utf-8"))
+    assert saved["code_verifier"] == "verifier-abc"
+    assert saved["redirect_uri"] == config.REMOTE_REDIRECT_URI
+    assert saved["auth_url"] == payload["auth_url"]
+    assert saved["method"] == "remote"
+    assert saved["created_at"] > 0
+
+    # Fresh process: no in-memory state, same config directory.
+    second = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    monkeypatch.setattr(second, "_new_flow", lambda redirect_uri=None: FakeFlow(redirect_uri, second))
+    status = second.status(probe=False)
+    assert status["pending_login"] is True
+    assert status["pending_resumed"] is True
+    assert status["pending_method"] == "remote"
+
+    done = second.complete_login("good-code")
+    assert done["status"] == "authenticated"
+    assert TokenStore(token_path).load().token == "tok"
+    assert not pending_file.exists()
+
+
+def test_restored_flow_reuses_saved_verifier(tmp_path, monkeypatch):
+    token_path = tmp_path / "t.json"
+    first = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    monkeypatch.setattr(first, "_new_flow", lambda redirect_uri=None: FakeFlow(redirect_uri, first))
+    first.start_login(method="remote")
+
+    second = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    seen = {}
+
+    def capture(redirect_uri=None):
+        flow = FakeFlow(redirect_uri, second)
+        seen["flow"] = flow
+        return flow
+
+    monkeypatch.setattr(second, "_new_flow", capture)
+    second.complete_login("good-code")
+    assert seen["flow"].code_verifier == "verifier-abc"
+    assert seen["flow"].redirect_uri == config.REMOTE_REDIRECT_URI
+
+
+def test_start_login_reuses_pending_from_disk(tmp_path, monkeypatch):
+    token_path = tmp_path / "t.json"
+    first = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    monkeypatch.setattr(first, "_new_flow", lambda redirect_uri=None: FakeFlow(redirect_uri, first))
+    payload = first.start_login(method="remote")
+
+    second = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    monkeypatch.setattr(second, "_new_flow", lambda redirect_uri=None: FakeFlow(redirect_uri, second))
+    again = second.start_login(method="remote")
+    assert again["auth_url"] == payload["auth_url"]
+    assert again.get("resumed") is True
+
+
+def test_expired_pending_login_is_discarded(tmp_path):
+    token_path = tmp_path / "t.json"
+    pending_file = tmp_path / config.PENDING_LOGIN_FILENAME
+    pending_file.write_text(
+        json.dumps({
+            "version": 1,
+            "redirect_uri": config.REMOTE_REDIRECT_URI,
+            "code_verifier": "verifier-abc",
+            "auth_url": "https://accounts.google.com/o/oauth2/auth?x=1",
+            "method": "remote",
+            "created_at": time.time() - config.PENDING_LOGIN_TTL - 5,
+        }),
+        encoding="utf-8",
+    )
+    mgr = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    assert "pending_login" not in mgr.status(probe=False)
+    with pytest.raises(AuthError, match="Aucun login"):
+        mgr.complete_login("good-code")
+    assert not pending_file.exists()
+
+
+def test_corrupt_pending_login_is_ignored(tmp_path):
+    token_path = tmp_path / "t.json"
+    (tmp_path / config.PENDING_LOGIN_FILENAME).write_text("garbage", encoding="utf-8")
+    mgr = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    assert "pending_login" not in mgr.status(probe=False)
+    with pytest.raises(AuthError, match="Aucun login"):
+        mgr.complete_login("good-code")
+
+
+def test_logout_clears_pending_login(tmp_path, monkeypatch):
+    token_path = tmp_path / "t.json"
+    mgr = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    monkeypatch.setattr(mgr, "_new_flow", lambda redirect_uri=None: FakeFlow(redirect_uri, mgr))
+    mgr.start_login(method="remote")
+    pending_file = tmp_path / config.PENDING_LOGIN_FILENAME
+    assert pending_file.exists()
+    mgr.logout()
+    assert not pending_file.exists()
+
+
+def test_loopback_login_is_persisted_too(tmp_path, monkeypatch):
+    token_path = tmp_path / "t.json"
+    mgr = AuthManager(mode="oauth2", token_store=TokenStore(token_path), open_browser=False)
+    monkeypatch.setattr(mgr, "_new_flow", lambda redirect_uri=None: FakeFlow(redirect_uri, mgr))
+    payload = mgr.start_login(open_browser=False)
+    pending_file = tmp_path / config.PENDING_LOGIN_FILENAME
+    assert pending_file.exists()
+    saved = json.loads(pending_file.read_text(encoding="utf-8"))
+    assert saved["method"] == "loopback"
+    assert saved["redirect_uri"] == payload["redirect_uri"]
+    mgr._close_pending()
+    assert not pending_file.exists()
