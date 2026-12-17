@@ -1,0 +1,23 @@
+colab-mcp
+Copyright 2026 Steph-ux
+
+This product includes software developed as part of the
+google-colab-cli project (https://github.com/googlecolab/colab-cli),
+Copyright 2026 Google LLC, licensed under the Apache License, Version 2.0.
+
+The following source files contain code adapted from google-colab-cli:
+
+  src/colab_mcp/client.py    (from colab_cli/client.py)
+  src/colab_mcp/contents.py  (from colab_cli/contents.py)
+  src/colab_mcp/runtime.py   (from colab_cli/runtime.py)
+  src/colab_mcp/auth.py      (OAuth flow and scopes from colab_cli/auth.py)
+
+src/colab_mcp/oauth_client.json is the public OAuth client shipped with
+google-colab-cli. It identifies the Colab application, not an end user,
+and contains no user credentials.
+
+Third-party runtime dependencies (installed, not vendored) keep their own
+licenses: mcp (MIT), google-auth (Apache-2.0), google-auth-oauthlib
+(Apache-2.0), requests (Apache-2.0), pydantic (MIT), websocket-client
+(Apache-2.0), jupyter-kernel-client (BSD-3-Clause, Datalayer), filelock (MIT),
+nbformat (BSD-3-Clause).
