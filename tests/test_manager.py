@@ -17,6 +17,7 @@ from colab_mcp.client import AssignmentInfo
 from colab_mcp.errors import (
     APIError,
     ColabMCPError,
+    ExecutionError,
     ExecutionTimeoutError,
     NoActiveSessionError,
     SessionNotFoundError,
@@ -138,6 +139,7 @@ class FakeRuntime:
         self.fail_exc = None
         self.executed = []
         self.closed = False
+        self.alive = True
         self.interrupted = False
         self.restarted = False
         self.kernel_client = self
@@ -165,6 +167,12 @@ class FakeRuntime:
             "execution_count": 1,
             "duration": 0.01,
         }
+
+    def is_alive(self):
+        return self.alive
+
+    def kernel_exists(self):
+        return True
 
     def interrupt(self):
         self.interrupted = True
@@ -486,6 +494,7 @@ def test_execute_tool_returns_summary(env):
     assert res["result"] == "result-value"
     assert res["session"] == "a"
     assert res["duration_seconds"] == 0.01
+    assert res["kernel_restarted"] is False
     assert env._test_runtimes[0].executed[0]["timeout"] == 30
     assert env.store.get("a").kernel_id == "kernel-1"
     assert env.store.get("a").session_id == "sess-1"
@@ -1109,3 +1118,85 @@ def test_drive_propagation_refused(env):
     res = env.drive_mount("a")
     assert res["status"] == "error"
     assert res["detail"]["ok"] is False
+
+def test_execute_heals_a_wedged_runtime(env):
+    """A runtime whose socket died is rebuilt instead of reused."""
+    env.assign(name="a", accelerator="T4")
+    env.execute_tool("a", "1")
+    first = env._test_runtimes[0]
+    first.alive = False
+
+    res = env.execute_tool("a", "2+2")
+
+    assert res["status"] == "ok"
+    assert first.closed is True
+    assert len(env._test_runtimes) == 2
+    assert [e["code"] for e in env._test_runtimes[1].executed] == ["2+2"]
+
+
+def test_execute_drops_the_runtime_after_a_transport_error(env):
+    """A lost connection is never replayed: the next call reconnects."""
+    env.assign(name="a", accelerator="T4")
+    env.execute_tool("a", "1")
+    rt = env._test_runtimes[0]
+    endpoint = env.get_session("a").endpoint
+    rt.fail_exc = ExecutionError("Connexion au kernel perdue.")
+
+    with pytest.raises(ExecutionError):
+        env.execute("a", "boom")
+
+    assert endpoint not in env._runtimes
+    assert rt.closed is True
+
+    rt.fail_exc = None
+    res = env.execute_tool("a", "2")
+
+    assert res["status"] == "ok"
+    assert len(env._test_runtimes) == 2
+    assert [e["code"] for e in env._test_runtimes[1].executed] == ["2"]
+
+
+def test_timeout_keeps_a_live_runtime(env):
+    """A slow cell keeps its kernel: the connection is still good."""
+    env.assign(name="a", accelerator="T4")
+    env.execute_tool("a", "1")
+    rt = env._test_runtimes[0]
+    rt.fail_exc = ExecutionTimeoutError("Timeout après 30s sans message du kernel.")
+
+    with pytest.raises(ExecutionTimeoutError):
+        env.execute("a", "slow")
+
+    assert env.get_session("a").endpoint in env._runtimes
+    assert rt.closed is False
+
+def test_execute_replays_once_when_the_kernel_never_started(env):
+    """Colab kills idle kernels: the cell is replayed once on a fresh kernel."""
+    env.assign(name="a", accelerator="T4")
+    env.execute_tool("a", "1")
+    first = env._test_runtimes[0]
+    gone = ExecutionError("Le kernel n'existe plus.")
+    gone.kernel_never_started = True
+    first.fail_exc = gone
+
+    res = env.execute_tool("a", "print('apres')")
+
+    assert res["status"] == "ok"
+    assert res["kernel_restarted"] is True
+    assert first.closed is True
+    assert len(env._test_runtimes) == 2
+    assert [e["code"] for e in env._test_runtimes[1].executed] == ["print('apres')"]
+
+
+def test_execute_does_not_replay_when_the_cell_may_have_run(env):
+    """If the kernel answered anything, replaying could duplicate side effects."""
+    env.assign(name="a", accelerator="T4")
+    env.execute_tool("a", "1")
+    rt = env._test_runtimes[0]
+    gone = ExecutionError("Le kernel n'existe plus.")
+    gone.kernel_never_started = False
+    rt.fail_exc = gone
+
+    with pytest.raises(ExecutionError):
+        env.execute("a", "open('/tmp/x','w').write('1')")
+
+    assert len(env._test_runtimes) == 1

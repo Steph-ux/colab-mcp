@@ -30,6 +30,7 @@ from .errors import (
     APIError,
     AuthError,
     ColabMCPError,
+    ExecutionError,
     ExecutionTimeoutError,
     FileOperationError,
     NoActiveSessionError,
@@ -514,14 +515,38 @@ class ColabManager:
             self._set_default(None)
 
     # ------------------------------------------------------------- runtime
+    def _drop_runtime(self, endpoint: str, rt: Any) -> None:
+        """Forget ``rt`` and close its channels (never fails the caller)."""
+        with self._runtime_lock:
+            if self._runtimes.get(endpoint) is rt:
+                self._runtimes.pop(endpoint, None)
+        if rt is None:
+            return
+        try:
+            rt.close()
+        except Exception as exc:  # a dead socket often throws on close
+            logger.debug("Fermeture du runtime %s impossible: %s", endpoint, exc)
+
     def _get_runtime(self, state: SessionState):
         with self._runtime_lock:
             rt = self._runtimes.get(state.endpoint)
             if rt is not None:
-                if getattr(rt, "_kernel_client", None) is None:
-                    rt.url = state.url
-                    rt.token = state.token
-                return rt
+                # A runtime whose websocket closed would make every later call
+                # hang until the idle timeout: drop it and reconnect.  Custom
+                # runtimes without ``is_alive`` are assumed healthy.
+                alive = getattr(rt, "is_alive", None)
+                if callable(alive) and not alive():
+                    logger.warning(
+                        "Runtime %s injoignable (socket fermé): reconnexion.",
+                        state.endpoint,
+                    )
+                    self._drop_runtime(state.endpoint, rt)
+                    rt = None
+                else:
+                    if getattr(rt, "_kernel_client", None) is None:
+                        rt.url = state.url
+                        rt.token = state.token
+                    return rt
 
             def on_kernel(kid: str) -> None:
                 self.store.update(state.name, kernel_id=kid)
@@ -546,21 +571,65 @@ class ColabManager:
         timeout: float | None = None,
         on_output: Callable[[dict[str, Any]], None] | None = None,
         allow_stdin: bool = False,
+        _attempt: int = 0,
     ) -> dict[str, Any]:
         if timeout is None:
             timeout = config.KERNEL_IDLE_TIMEOUT
         state = self.get_session(name)
+        try:
+            return self._execute_once(state, code, timeout, on_output, allow_stdin)
+        except ExecutionError as exc:
+            self._drop_runtime(state.endpoint, self._runtimes.get(state.endpoint))
+            # Colab stops idle kernels and leaves the websocket open: the cell
+            # never reached the kernel, so replaying it once on a fresh kernel
+            # is safe (and is what makes a server feel alive after a pause).
+            if getattr(exc, "kernel_never_started", False) and _attempt < 1:
+                logger.warning(
+                    "Kernel disparu avant réception de la cellule: "
+                    "reconnexion et nouvel essai."
+                )
+                result = self.execute(
+                    name=state.name, code=code, timeout=timeout,
+                    on_output=on_output, allow_stdin=allow_stdin,
+                    _attempt=_attempt + 1,
+                )
+                # The replay ran on a brand-new kernel: every variable and
+                # import from earlier cells is gone, the caller must know.
+                result["kernel_restarted"] = True
+                return result
+            raise
+
+    def _execute_once(
+        self,
+        state: SessionState,
+        code: str,
+        timeout: float,
+        on_output: Callable[[dict[str, Any]], None] | None,
+        allow_stdin: bool,
+    ) -> dict[str, Any]:
         lock = self._lock_for(state.endpoint)
         with lock:
             rt = self._get_runtime(state)
             self.store.update(state.name, running="execute",
                               last_used_at=datetime.now(timezone.utc))
             try:
-                result = rt.execute(code, timeout=timeout, on_output=on_output,
-                                    allow_stdin=allow_stdin)
+                return rt.execute(code, timeout=timeout, on_output=on_output,
+                                  allow_stdin=allow_stdin)
+            except ExecutionTimeoutError:
+                # A timeout normally leaves the kernel busy with a long cell:
+                # keep the connection, but forget it if the socket died.
+                alive = getattr(rt, "is_alive", None)
+                if callable(alive) and not alive():
+                    self._drop_runtime(state.endpoint, rt)
+                raise
+            except ExecutionError:
+                # Transport loss (socket closed / listener died).  The cell is
+                # deliberately *not* replayed here: whether it ran is unknown.
+                # Dropping the runtime makes the next call connect cleanly.
+                self._drop_runtime(state.endpoint, rt)
+                raise
             finally:
                 self.store.update(state.name, running=None)
-        return result
 
     def execute_tool(self, name: str | None = None, code: str = "",
                      timeout: float | None = None, include_images: bool = False) -> dict[str, Any]:
@@ -571,6 +640,7 @@ class ColabManager:
             "execution_count": result.get("execution_count"),
             "duration_seconds": result.get("duration"),
             "session": self.resolve_name(name),
+            "kernel_restarted": result.get("kernel_restarted", False),
             **summary,
         }
 

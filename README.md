@@ -96,6 +96,10 @@ Le serveur embarque le client OAuth public officiel de Colab (`oauth_client.json
 
 Le login en cours est persisté dans `~/.config/colab-mcp/pending_login.json` (verifier PKCE + `redirect_uri` + URL d'autorisation, aucun token) pendant `COLAB_MCP_PENDING_LOGIN_TTL` secondes (600 par défaut), et supprimé dès que le login aboutit, est annulé ou expire. Un redémarrage du serveur entre `colab_auth_login(method="remote")` et `colab_auth_complete(code=...)` ne perd donc plus le `code_verifier` ; la reprise est signalée par `resumed: true` dans `colab_auth_status`. Sur POSIX le fichier est en `0600` ; sous Windows il hérite des ACL du profil utilisateur (comme `oauth_token.json`).
 
+## Robustesse des runtimes
+
+Colab arrête les kernels inactifs (et les tue sur OOM) **sans fermer le websocket** : un client naïf attend alors le timeout complet avant d'échouer. Le serveur sonde `GET /api/kernels/<id>` toutes les 10 s de silence, signale la disparition en quelques secondes, jette le runtime mort et rejoue la cellule une seule fois sur un kernel neuf — uniquement si le kernel n'avait encore rien reçu, donc sans risque de doubler un effet de bord. La réponse porte alors `kernel_restarted: true` : les variables des cellules précédentes ont disparu. Un socket fermé est détecté immédiatement (`is_alive()`), sans attendre.
+
 ## Configuration
 
 Toutes les options passent par des variables d'environnement :

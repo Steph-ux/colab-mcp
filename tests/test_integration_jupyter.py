@@ -337,7 +337,9 @@ def test_manager_full_stack_against_real_jupyter(jupyter_server, tmp_path):
     assert created["status"] == "created"
     try:
         # -- execution through the real kernel
-        res = mgr.execute_tool("live", "print('depuis kernel'); 3 * 3")
+        # Bounded on purpose: a first print must not eat the 300 s prod
+        # default, so a wedged kernel fails the test with a clear traceback.
+        res = mgr.execute_tool("live", "print('depuis kernel'); 3 * 3", timeout=60)
         assert res["status"] == "ok"
         assert res["stdout"] == "depuis kernel\n"
         assert res["result"] == "9"

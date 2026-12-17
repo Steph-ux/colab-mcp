@@ -84,7 +84,10 @@ class FakeKernelClient:
 
     def __init__(self):
         self.ws = FakeWS()
-        self._manager = types.SimpleNamespace(client=self.ws)
+        self._manager = types.SimpleNamespace(
+            client=self.ws,
+            refresh_model=lambda: {"id": "kernel-1", "execution_state": "idle"},
+        )
         self.reply = None
         self.stdin_calls = []
 
@@ -381,3 +384,67 @@ def test_lifecycle_helpers():
     assert rt._kernel_client is None
     rt.close()  # idempotent
     assert calls == {"interrupt": 1, "restart": 1, "stop": 1, "refresh": 1, "list": 1}
+
+def test_is_alive_true_when_not_connected():
+    rt = ColabRuntime(url="http://fake.local", token="tok")
+    assert rt.is_alive() is True
+
+
+def test_is_alive_false_when_socket_closed():
+    rt, kc = make_runtime(lambda code: ([], shell_reply("ok", 1)))
+    assert rt.is_alive() is True
+    kc.ws.connection_ready.clear()
+    assert rt.is_alive() is False
+
+
+def test_is_alive_false_when_listener_thread_died():
+    rt, kc = make_runtime(lambda code: ([], shell_reply("ok", 1)))
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    kc.ws.connection_thread = dead
+    assert rt.is_alive() is False
+
+
+def test_execute_fails_fast_when_listener_thread_died():
+    """A dead listener must fail in seconds, not after the whole idle timeout."""
+    rt, kc = make_runtime(lambda code: ([], shell_reply("ok", 1)))
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    kc.ws.connection_thread = dead
+
+    started = time.monotonic()
+    with pytest.raises(ExecutionError):
+        rt.execute("1 + 1", timeout=300)
+    assert time.monotonic() - started < 5
+
+def test_execute_detects_a_kernel_killed_while_waiting():
+    """Colab leaves the socket open: the server must be asked, not assumed."""
+    rt, kc = make_runtime(lambda code: ([], shell_reply("ok", 1)))
+    kc.ws.script = lambda code: ([], shell_reply("ok", 1))
+    kc._manager.refresh_model = lambda: None  # 404: kernel gone
+
+    started = time.monotonic()
+    with pytest.raises(ExecutionError) as err:
+        rt.execute("1 + 1", timeout=300)
+
+    assert time.monotonic() - started < 20
+    assert getattr(err.value, "kernel_never_started", False) is True
+    assert "n'existe plus" in str(err.value)
+
+
+def test_execute_keeps_waiting_when_the_kernel_still_exists():
+    """A long cell with no output must not be killed by the liveness probe."""
+    rt, kc = make_runtime(lambda code: ([], shell_reply("ok", 1)))
+    kc._manager.refresh_model = lambda: {"id": "kernel-1", "execution_state": "busy"}
+
+    with pytest.raises(ExecutionTimeoutError):
+        rt.execute("1 + 1", timeout=3)
+
+
+def test_is_alive_false_when_the_manager_dropped_its_client():
+    rt, kc = make_runtime(lambda code: ([], shell_reply("ok", 1)))
+    kc._manager.client = None
+    kc._manager.refresh_model = lambda: None
+    assert rt.is_alive() is False

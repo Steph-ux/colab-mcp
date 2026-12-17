@@ -21,6 +21,10 @@ from .errors import ExecutionError, ExecutionTimeoutError
 logger = logging.getLogger(__name__)
 
 _SECONDS_BETWEEN_SLICES = 1.0
+# While a cell produces no message, poll the server for kernel existence this
+# often (cheap HTTP GET, only on silence) so a killed kernel is reported in
+# seconds instead of after the whole idle timeout.
+_LIVENESS_INTERVAL = 10.0
 _KERNEL_GONE = frozenset({"dead", "restarting"})
 
 # jupyter-kernel-client spawns its websocket listener as a non-daemon thread:
@@ -163,6 +167,31 @@ class ColabRuntime:
             self._kernel_client = self._build_kernel_client()
         return self._kernel_client
 
+    def is_alive(self) -> bool:
+        """Is the existing connection still usable?
+
+        ``True`` when nothing is connected yet (there is no stale socket to
+        heal), ``False`` once the websocket closed or its listener thread
+        stopped while the channels still believe they are ready.  Without this
+        check a wedged runtime makes every later ``execute`` wait for the full
+        idle timeout and then raise, instead of reconnecting.
+        """
+        if self._kernel_client is None:
+            return True
+        try:
+            client = self._kernel_client._manager.client
+        except (AttributeError, RuntimeError):
+            # ``KernelHttpManager.client`` raises once refresh_model() saw a
+            # 404 and dropped the kernel; AttributeError covers test doubles.
+            return False
+        if client is None:
+            return False
+        connection_ready = getattr(client, "connection_ready", None)
+        if connection_ready is not None and not connection_ready.is_set():
+            return False
+        thread = getattr(client, "connection_thread", None)
+        return thread is None or thread.is_alive()
+
     # -------------------------------------------------------------- execution
     def execute(
         self,
@@ -254,12 +283,26 @@ class ColabRuntime:
         msg_id = client.execute(
             code, allow_stdin=False, silent=silent, store_history=store_history
         )
+        # Set as soon as the kernel answers anything for *this* request: from
+        # that point the cell may have run, so it must never be replayed.
+        started = False
 
         def next_message(get_msg, waiting_for):
+            nonlocal started
             deadline = (time.monotonic() + timeout) if timeout is not None else None
+            probe_at = time.monotonic() + _LIVENESS_INTERVAL
             while True:
                 if not client.connection_ready.is_set():
                     raise ExecutionError("Connexion au kernel perdue.")
+                # ``connection_ready`` is only cleared by the close callback:
+                # if the listener thread died first (websocket-client error),
+                # nothing will ever fill the queues again, so fail now instead
+                # of consuming the whole idle timeout in silence.
+                thread = getattr(client, "connection_thread", None)
+                if thread is not None and not thread.is_alive():
+                    raise ExecutionError(
+                        "Connexion au kernel perdue (thread d'écoute terminé)."
+                    )
                 wait = _SECONDS_BETWEEN_SLICES
                 if deadline is not None:
                     left = deadline - time.monotonic()
@@ -272,11 +315,25 @@ class ColabRuntime:
                 try:
                     msg = get_msg(timeout=wait)
                 except queue.Empty:
+                    # Colab kills idle kernels without closing the websocket, so
+                    # silence alone is not a signal: ask the server whether the
+                    # kernel still exists instead of waiting out the full idle
+                    # timeout on a runtime that will never answer.
+                    if time.monotonic() >= probe_at:
+                        probe_at = time.monotonic() + _LIVENESS_INTERVAL
+                        if self.kernel_exists() is False:
+                            exc = ExecutionError(
+                                "Le kernel n'existe plus (arrêté côté serveur "
+                                f"pendant l'attente de {waiting_for})."
+                            )
+                            exc.kernel_never_started = not started  # type: ignore[attr-defined]
+                            raise exc
                     continue
                 state = msg.get("content", {}).get("execution_state")
                 if msg["header"]["msg_type"] == "status" and state in _KERNEL_GONE:
                     raise ExecutionError(f"Le kernel est devenu '{state}' avant la fin du code.")
                 if msg.get("parent_header", {}).get("msg_id") == msg_id:
+                    started = True
                     return msg
 
         while True:
@@ -297,6 +354,20 @@ class ColabRuntime:
 
     def refresh_kernel_model(self) -> dict[str, Any] | None:
         return self.kernel_client._manager.refresh_model()
+
+    def kernel_exists(self) -> bool | None:
+        """Does the server still know this kernel?
+
+        ``None`` means "unknown": a probe must never fail a cell that is
+        legitimately running for minutes without output.
+        """
+        if self._kernel_client is None:
+            return None
+        try:
+            model = self.refresh_kernel_model()
+        except Exception:
+            return None
+        return model is not None
 
     def list_kernels(self) -> list[dict[str, Any]]:
         return self.kernel_client._manager.list_kernels()
